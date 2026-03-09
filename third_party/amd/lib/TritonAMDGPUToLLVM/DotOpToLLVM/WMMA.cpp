@@ -24,6 +24,7 @@
 #include "../PatternTritonGPUOpToLLVM.h"
 #include "TritonAMDGPUTransforms/WmmaGroup.h"
 #include "Utility.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -40,7 +41,7 @@ using ValueTable = std::map<std::tuple<unsigned, unsigned, unsigned>, Value>;
 ValueTable getValuesFromDotOperandLayoutStruct(
     ConversionPatternRewriter &rewriter, const LLVMTypeConverter *typeConverter,
     int wmmaVer, Value value, int batch, int n0, int n1, int kBase,
-    int kPadding, Type type, Location loc) {
+    int kPadding, Type type, Location loc, int inv_scale=0) {
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto elems = unpackLLElements(loc, value, rewriter);
   ValueTable vals;
@@ -52,8 +53,9 @@ ValueTable getValuesFromDotOperandLayoutStruct(
         Value rawElems = tb.undef(ty);
 
         for (int k = 0; k < kBase; ++k) {
-          int idx = n0 * n1 * kBase * b + kBase * (n1 * i + j) + k;
-          if (k < kBase - kPadding) {
+          int idx = (n0 * n1 * kBase * b + kBase * (n1 * i + j) + k) >> inv_scale;
+          if (k < kBase - kPadding && idx<elems.size()) {
+
             rawElems =
                 tb.insert_element(ty, rawElems, elems[idx], tb.i32_val(k));
           } else {
@@ -73,20 +75,70 @@ ValueTable getValuesFromDotOperandLayoutStruct(
           if (wmmaVer < 3)
             convertedElems = tb.bitcast(rawElems, vec_ty(i16_ty, kBase));
         } else {
-          auto elems = kBase * type.getIntOrFloatBitWidth() /
-                       i32_ty.getIntOrFloatBitWidth();
-          assert(elems >= 1 && "unexpected number of elements");
-          if (elems == 1)
-            convertedElems = tb.bitcast(rawElems, i32_ty);
-          else
-            convertedElems = tb.bitcast(rawElems, vec_ty(i32_ty, elems));
-        }
+          // Generalize: ceil bits to u32(s)
+          unsigned bitWidth = kBase * type.getIntOrFloatBitWidth();
+          unsigned numU32s = (bitWidth + 31) / 32;
+          Type i32Ty = rewriter.getI32Type();  // i32_ty
+          
+          if (numU32s == 1) {
+            Type srcTy = typeConverter->convertType(type);
+            Value firstElem = tb.extract_element(srcTy, rawElems, tb.i32_val(0));
+            convertedElems = rewriter.create<LLVM::ZExtOp>(loc, i32Ty, firstElem);
+          } else {
+            // Multi: bitcast as before
+            convertedElems = tb.bitcast(rawElems, vec_ty(i32Ty, numU32s));
+          }
+        } 
         vals[{b, i, j}] = convertedElems;
       }
     }
   }
   return vals;
 }
+
+Value struct_to_u32(TritonLLVMOpBuilder &tb, ConversionPatternRewriter &rewriter, Location loc, Value struct_val, int base, int num) {
+  Value b0 = rewriter.create<LLVM::ExtractValueOp>(loc, i8_ty, struct_val, ArrayRef<long>{base+0});
+  Value b1 = rewriter.create<LLVM::ExtractValueOp>(loc, i8_ty, struct_val, ArrayRef<long>{base+1});
+  Value b2 = rewriter.create<LLVM::ExtractValueOp>(loc, i8_ty, struct_val, ArrayRef<long>{base+2});
+  Value b3 = rewriter.create<LLVM::ExtractValueOp>(loc, i8_ty, struct_val, ArrayRef<long>{base+3});
+
+  Value r0 = tb.zext(i32_ty, b0);
+  Value r1 = tb.shl(tb.zext(i32_ty, b1), tb.i32_val(8));
+  Value r2 = tb.shl(tb.zext(i32_ty, b2), tb.i32_val(16));
+  Value r3 = tb.shl(tb.zext(i32_ty, b3), tb.i32_val(24));
+  return tb.or_(tb.or_(r0, r1), tb.or_(r2, r3));
+}
+
+// 'value': vector of 4 u8's
+// batch=1 n0=1 n1=8 kBase=1
+// Each thread fetches 8 'value's either from lanes 0..7 (if it is below 16) or from lanes 8..15 (if it is above 1),
+// and returns a matrix of [batch, n0, 8] u8's
+
+ValueTable getValuesFromDotOperandLayoutStruct_ScaleShuffle(
+    ConversionPatternRewriter &rewriter, const LLVMTypeConverter *typeConverter,
+    int wmmaVer, Value value, int batch, int n0, int n1, int kBase,
+    int kPadding, Type type, Location loc) {
+  auto tb = TritonLLVMOpBuilder(loc, rewriter);
+  ValueTable vals;
+
+  Value lane_id = rewriter.create<LLVM::AndOp>(loc, rewriter.create<ROCDL::ThreadIdXOp>(loc, i32_ty), tb.i32_val(16));
+  lane_id = tb.lshr(lane_id, tb.i32_val(1));
+  for (int b = 0; b < batch; b++) 
+  {
+    for (int i = 0; i < n0; i++) 
+    {
+      auto slice = struct_to_u32(tb, rewriter, loc, value, (n0 * n1 * b + n1 * i)>>1, 4);
+
+      for (int k=0; k<8; k++) {
+        vals[{b, i, k}] = mlir::LLVM::AMD::shuffleIdx(loc, rewriter, slice, tb.add(tb.i32_val(k), lane_id), ISAFamily::RDNA4);
+//        vals[{b, i, k}] = slice;
+      }
+    }
+  }
+  return vals;
+}
+
+
 
 static inline int32_t getWmmaF8F6F4MatrixFormat(Type t) {
   return llvm::TypeSwitch<Type, int32_t>(t)
@@ -160,7 +212,7 @@ Value generateScaledWMMAIntrinsic(ConversionPatternRewriter &rewriter,
                                   Value valB, Value valScaleB, Value valC,
                                   Type aElType, Type bElType, Type dElType,
                                   int scaleKWidth, int opSelScaleA,
-                                  int opSelScaleB) {
+                                  int opSelScaleB, int wmmaVer) {
   assert(scaleKWidth == 4 || scaleKWidth == 8);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   std::string name = "llvm.amdgcn.wmma.scale";
@@ -365,9 +417,13 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   auto wmmaLayout = cast<AMDWmmaEncodingAttr>(
       cast<RankedTensorType>(op.getResult().getType()).getEncoding());
   int wmmaVer = wmmaLayout.getVersion();
-  assert(wmmaVer == 3 && "Scaled dot not supported for wmma1/wmma2");
+  assert(wmmaVer >= 2 && "Scaled dot not supported for wmma1");
+
   auto warpsPerCTA = wmmaLayout.getWarpsPerCTA();
   auto mnkDim = wmmaLayout.getInstrShape();
+
+  FailureOr<WmmaIntrinsic> maybeWmmaIntrinsic;
+  std::string intrinsicName;
 
   auto loc = op.getLoc();
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
@@ -384,8 +440,25 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   auto elemTy = aTensorTy.getElementType();
   const auto rank = aTensorTy.getShape().size();
 
+  if (wmmaVer == 2) {
+    auto dElemTy = dTensorTy.getElementType();
+     maybeWmmaIntrinsic = wmmaLayout.getIsTransposed()
+            ? WmmaIntrinsic::get(wmmaVer, mnkDim[1], mnkDim[0], mnkDim[2],
+                                 elemTy, elemTy, dElemTy)
+            : WmmaIntrinsic::get(wmmaVer, mnkDim[0], mnkDim[1], mnkDim[2],
+                                 elemTy, elemTy, dElemTy);
+    if (failed(maybeWmmaIntrinsic)) {
+      return op.emitError(
+          "no matching matrix core intrinsic due to unsupported element type");
+    }
+    unsigned kDim = maybeWmmaIntrinsic->kDim;
+    intrinsicName = maybeWmmaIntrinsic->name;
+    unsigned kBase = maybeWmmaIntrinsic->kBase;
+    assert (kBase == 8);
+  }
+
   unsigned kDim = mnkDim[2];
-  unsigned kBase = 64;
+  unsigned kBase = (wmmaVer == 2) ? 8 : 64;
 
   bool isFp4A = op.getAElemType() == triton::ScaleDotElemType::E2M1;
   int kBaseA = isFp4A ? kBase / 2 : kBase;
@@ -425,8 +498,11 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   auto paddingFactor = kDimA > kDimTensorA ? (kDimA / kDimTensorA) : 1;
   auto kPaddingA = kBaseA - kBaseA / paddingFactor;
   auto kPaddingB = kBaseB - kBaseB / paddingFactor;
-  auto KBaseScale = 4;
-
+  auto KBaseScale = wmmaVer==2 ? 1 : 4;
+  auto kBaseScaleInv = wmmaVer==2 ? 1 : 0;
+  // numRepB=1 numRepM=1 numRepK=1 numRepK=8 tilesPerWarp[rank-2]=1 tilesPerWarp[rank-1]=1
+  // ha,hb are [8,8]
+  // loadedA, loadedB are [64]
   ValueTable ha = getValuesFromDotOperandLayoutStruct(
       rewriter, typeConverter, wmmaVer, loadedA, numRepB, numRepM, numRepK,
       kBaseA, kPaddingA, aTensorTy.getElementType(), loc);
@@ -436,11 +512,21 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   ValueTable sa = getValuesFromDotOperandLayoutStruct(
       rewriter, typeConverter, wmmaVer, loadedAScale, numRepB,
       numRepM / tilesPerWarp[0], numRepK, KBaseScale, 0,
-      aScaleTensorTy.getElementType(), loc);
-  ValueTable sb = getValuesFromDotOperandLayoutStruct(
+      aScaleTensorTy.getElementType(), loc, kBaseScaleInv);
+  // loadedBScale is [4]
+  // sb is [8]
+
+  ValueTable sb;
+  if (wmmaVer == 2)
+    sb = getValuesFromDotOperandLayoutStruct_ScaleShuffle(
       rewriter, typeConverter, wmmaVer, loadedBScale, numRepB,
       numRepN / tilesPerWarp[1], numRepK, KBaseScale, 0,
       bScaleTensorTy.getElementType(), loc);
+  else
+    sb = getValuesFromDotOperandLayoutStruct(
+      rewriter, typeConverter, wmmaVer, loadedBScale, numRepB,
+      numRepN / tilesPerWarp[1], numRepK, KBaseScale, 0,
+      bScaleTensorTy.getElementType(), loc, kBaseScaleInv);
   auto dstElemTy = dTensorTy.getElementType();
   auto fc = unpackLLElements(loc, loadedC, rewriter);
 
@@ -455,6 +541,9 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   auto elemsPerVec = mnkDim[0] * mnkDim[1] / warpSize;
   auto dElemsToStorePerThread = mnkDim[0] * mnkDim[1] / warpSize;
   auto vecTy = vec_ty(dstElemTy, elemsPerVec);
+  Value lane_id = rewriter.create<LLVM::AndOp>(loc, rewriter.create<ROCDL::ThreadIdXOp>(loc, i32_ty), tb.i32_val(16));
+  lane_id = tb.lshr(lane_id, tb.i32_val(1));
+
   for (int b = 0; b < numRepB; ++b) {
     for (int m = 0; m < numRepM; ++m) {
       for (int n = 0; n < numRepN; ++n) {
@@ -463,28 +552,95 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
         auto nRepOffId = n * dElemsToStorePerThread;
         auto fcThreadOffIdx = batchOffIdx + mRepOffId + nRepOffId;
 
+        Value zeroAcc = rewriter.create<LLVM::ConstantOp>(loc, vecTy, rewriter.getZeroAttr(vecTy));
         Value acc = tb.undef(vecTy);
         for (unsigned v = 0; v < dElemsToStorePerThread; ++v) {
           acc = tb.insert_element(vecTy, acc, fc[fcThreadOffIdx + v],
                                   tb.i32_val(v));
         }
-        for (size_t k = 0; k < numRepK; k++) {
-          int scaleOpSelA = m % tilesPerWarp[rank - 2];
-          int scaleOpSelB = n % tilesPerWarp[rank - 1];
-          acc = wmmaLayout.getIsTransposed()
-                    ? generateScaledWMMAIntrinsic(
-                          rewriter, loc, hb[{b, n, k}],
-                          sb[{b, n / tilesPerWarp[rank - 1], k}], ha[{b, m, k}],
-                          sa[{b, m / tilesPerWarp[rank - 2], k}], acc,
-                          scaledBElemType, scaledAElemType, dstElemTy,
-                          KBaseScale, scaleOpSelB, scaleOpSelA)
-                    : generateScaledWMMAIntrinsic(
-                          rewriter, loc, ha[{b, m, k}],
-                          sa[{b, m / tilesPerWarp[rank - 2], k}], hb[{b, n, k}],
-                          sb[{b, n / tilesPerWarp[rank - 1], k}], acc,
-                          scaledAElemType, scaledBElemType, dstElemTy,
-                          KBaseScale, scaleOpSelA, scaleOpSelB);
+
+        Value v_scale = tb.undef(vecTy);
+
+        int scaleOpSelA = m % tilesPerWarp[rank - 2];
+        int scaleOpSelB = n % tilesPerWarp[rank - 1];
+        if (wmmaVer >= 3) {
+          for (size_t k = 0; k < numRepK; k++) {
+            // Native v3
+            acc = wmmaLayout.getIsTransposed()
+              ? generateScaledWMMAIntrinsic(
+                    rewriter, loc, hb[{b, n, k}],
+                    sb[{b, n / tilesPerWarp[rank - 1], k}], ha[{b, m, k}],
+                    sa[{b, m / tilesPerWarp[rank - 2], k}], acc,
+                    scaledBElemType, scaledAElemType, dstElemTy,
+                    KBaseScale, scaleOpSelB, scaleOpSelA, wmmaVer)
+              : generateScaledWMMAIntrinsic(
+                    rewriter, loc, ha[{b, m, k}],
+                    sa[{b, m / tilesPerWarp[rank - 2], k}], hb[{b, n, k}],
+                    sb[{b, n / tilesPerWarp[rank - 1], k}], acc,
+                    scaledAElemType, scaledAElemType, dstElemTy,
+                    KBaseScale, scaleOpSelA, scaleOpSelB, wmmaVer);
+            }
+          } else {
+            /***
+             * 
+             *  We compute a M=16 K=128 N=16 GEMM per warp (output shape 16*16).
+             * 
+             *  Each warp receives 16x128 values of A, 16x128 values of B, 
+             * 16x4 values of scale_a, and 16x4 values of scale_b. 
+             * 
+             * Each thread receives 16x4 values of A, 16x4 values of B, and 4 scales for each.
+             * 
+             * Full warp produces 32 threads * nRepK=8 * elemsPerVec=8 floats (accumulated to 32*8).
+             * 
+             * These 2048 floats are then scaled by 1024 different scales (since block scale is 16,
+             * every 32 consecutive inputs share a scale, so the same scale is reused for two intrinsics.)
+             * 
+             * Each of 32 threads uses 32 scale pair combinations. It uses 4 'a' scales  (repeatedly), and 32
+             * different 'b' scales
+             * 
+             * */
+            // v2: Unscaled F8 WMMA + post-scale
+/*
+            acc = wmmaLayout.getIsTransposed()
+              ? generateWMMAOp(rewriter, loc, wmmaVer, hb[{b, n, k}], ha[{b, m, k}],
+                               acc, bTensorTy.getElementType(), aTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt)
+              : generateWMMAOp(rewriter, loc, wmmaVer, ha[{b, m, k}], hb[{b, n, k}],
+                               acc, aTensorTy.getElementType(), bTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt);
+*/
+          for (size_t k = 0; k < numRepK; k+=2) {
+
+            Value tileAcc = wmmaLayout.getIsTransposed()
+              ? generateWMMAOp(rewriter, loc, wmmaVer, hb[{b, n, k}], ha[{b, m, k}],
+                               zeroAcc, bTensorTy.getElementType(), aTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt)
+              : generateWMMAOp(rewriter, loc, wmmaVer, ha[{b, m, k}], hb[{b, n, k}],
+                               zeroAcc, aTensorTy.getElementType(), bTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt);
+
+            tileAcc = wmmaLayout.getIsTransposed()
+              ? generateWMMAOp(rewriter, loc, wmmaVer, hb[{b, n, k+1}], ha[{b, m, k+1}],
+                               tileAcc, bTensorTy.getElementType(), aTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt)
+              : generateWMMAOp(rewriter, loc, wmmaVer, ha[{b, m, k+1}], hb[{b, n, k+1}],
+                               tileAcc, aTensorTy.getElementType(), bTensorTy.getElementType(),
+                               dstElemTy, intrinsicName, std::nullopt);
+
+            Value sa_lane = tb.shl(sa[{b, m / tilesPerWarp[rank - 2], k}], tb.i32_val(23));
+            Value sa_f32 = rewriter.create<LLVM::BitcastOp>(loc, f32_ty, sa_lane);
+
+            for (unsigned i=0; i<elemsPerVec; i++) {
+              Value sb_lane_k = sb[{b, n / tilesPerWarp[rank - 1], i}];
+              auto elem = tb.and_(tb.lshr(sb_lane_k, tb.i32_val(k*4)), tb.i32_val(0xFF));
+              //Value sb_lane = mlir::LLVM::AMD::shuffleIdx(loc, rewriter, sb_lane_k, tb.add(tb.i32_val(i), lane_id), ISAFamily::RDNA4);
+              Value sb_f32 = rewriter.create<LLVM::BitcastOp>(loc, f32_ty, tb.shl(elem, tb.i32_val(23)));
+              v_scale = tb.insert_element(vecTy, v_scale, tb.fmul(sb_f32, sa_f32), tb.i32_val(i));
+            }
+            acc = tb.fma(tileAcc, v_scale, acc);
+          }
         }
+      
         for (unsigned v = 0; v < dElemsToStorePerThread; ++v) {
           fc[fcThreadOffIdx + v] =
               tb.extract_element(dstElemTy, acc, tb.i32_val(v));
@@ -492,7 +648,6 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
       }
     }
   }
-
   Type structTy = LLVM::LLVMStructType::getLiteral(
       wmmaLayout.getContext(), SmallVector<Type>(fc.size(), dstElemTy));
   Value res = packLLElements(loc, typeConverter, fc, rewriter, structTy);

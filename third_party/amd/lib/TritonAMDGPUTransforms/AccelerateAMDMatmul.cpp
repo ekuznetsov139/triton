@@ -1246,7 +1246,7 @@ public:
                                 PatternRewriter &rewriter) const override {
     using TensorValue = TypedValue<RankedTensorType>;
 
-    if (wmmaVersion != 3) {
+    if (wmmaVersion < 2) { //!= 3) {
       return rewriter.notifyMatchFailure(
           dotOp, "F8F6F4 scaled dot is only natively supported on gfx1250");
     }
@@ -1269,6 +1269,10 @@ public:
 
     ScaleDotElemType aElemType = dotOp.getAElemType();
     ScaleDotElemType bElemType = dotOp.getBElemType();
+
+    if (wmmaVersion == 2 && aElemType == ScaleDotElemType::E2M1) {
+      return rewriter.notifyMatchFailure(dotOp, "mxfp4 not supported on RDNA3");
+    }
     auto supportsTypes = [](ScaleDotElemType elemType) {
       return elemType == ScaleDotElemType::E2M1 ||
              elemType == ScaleDotElemType::E4M3 ||
@@ -1287,16 +1291,12 @@ public:
 
     constexpr unsigned mDim = 16;
     constexpr unsigned nDim = 16;
-    constexpr unsigned kDim = 128;
-
+    unsigned kDim = (wmmaVersion == 2) ? 16 : 128;
     auto warpsPerTile =
         warpsPerTileWMMA(dotOp, oldShape, numWarps, {mDim, nDim});
 
     auto wmmaEnc = ttg::AMDWmmaEncodingAttr::get(
         ctx, wmmaVersion, true, warpsPerTile, ctaLayout, {mDim, nDim, kDim});
-    auto wmmaPackedEnc =
-        ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, true, warpsPerTile,
-                                      ctaLayout, {mDim, nDim, kDim / 2});
 
     auto newRetType =
         RankedTensorType::get(oldShape, oldRetType.getElementType(), wmmaEnc);
@@ -1322,7 +1322,12 @@ public:
 
     auto convertInputLayout = [&](TensorValue v, unsigned opIdx,
                                   bool isFp4) -> TensorValue {
-      auto parent = isFp4 ? wmmaPackedEnc : wmmaEnc;
+      // attempting to instantiate AMDWmmaEncodingAttr in v2 case would
+      // cause an assertion failure ({16,16,8} is illegal)
+      auto parent = isFp4 ? 
+          ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, true, warpsPerTile,
+                                      ctaLayout, {mDim, nDim, kDim / 2})
+          : wmmaEnc;
       auto vType = v.getType();
       auto newEnc = DotOperandEncodingAttr::get(ctx, opIdx, parent, 16);
       auto newVType = RankedTensorType::get(vType.getShape(),
@@ -1808,6 +1813,10 @@ struct TritonAMDGPUAccelerateMatmulPass
       break;
     case ISAFamily::RDNA3:
     case ISAFamily::RDNA4:
+      if (isaFamily == ISAFamily::RDNA4) {
+        mfmaPatterns.add<ScaledBlockedToScaledWMMAF8F6F4>(
+          context, /*wmmaVersion=*/2, /*benefit=*/4);
+      }
       ttg::populateDecomposeScaledBlockedPatterns(mfmaPatterns,
                                                   /*benefit=*/3);
       mfmaPatterns.add<::BlockedToWMMA>(
